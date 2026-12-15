@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       auto_extra_config:
-        description: 'auto = 按机型 WiFi 分组自动套用 extra-{wifi,nowifi}.config；off = 纯上游配置'
+        description: 'auto = 按机型 WiFi 分组自动套用 extra-{wifi,nowifi}.config；off = 纯上游配置（带 WiFi 机型仍强制开启无线）'
         required: false
         type: string
         default: 'auto'
@@ -387,11 +387,33 @@ jobs:
             echo "ℹ 纯上游配置（auto_extra_config=off 且未指定 extra_config）"
           fi
 
-          # SK-D849N CU 是唯一「按需启用原生 mt76」的带 WiFi 机型：
-          # 自动把 extra-wifi.config 里那段注释解开，免得手动改配置。
-          if [ "$WIFI_GROUP" = 'wifi' ] && [ "$PROFILE" = 'skyworth_sk-d849n-cu' ]; then
-            sed -i -E 's/^# (CONFIG_PACKAGE_(kmod-mt7915e|kmod-mt7916-firmware|wpad-openssl|zte-wlan-caldata)=y)$/\1/' .config
-            echo "✅ SK-D849N CU：已自动启用原生 mt76 四件套"
+          # ---- 带 WiFi 机型：无线一律开启，不做机型特判 ----
+          # 从 configs/extra-wifi.config 的 WIFI_FORCE 区块取全量无线符号，
+          # 无条件补齐进 .config：无论机型实测状态正常与否、无论
+          # auto_extra_config 是 auto/off、无论是否用了自定义 extra_config。
+          # 最终是否被 defconfig 剔除由上游源码/机型决定，CI 侧不裁剪。
+          if [ "$WIFI_GROUP" = 'wifi' ]; then
+            FORCE_SRC="$GITHUB_WORKSPACE/configs/extra-wifi.config"
+            if [ ! -f "$FORCE_SRC" ]; then
+              echo "::error::缺 configs/extra-wifi.config，无法强制开启无线"; exit 1
+            fi
+            FORCE_TMP="$(mktemp)"
+            awk '/^# WIFI_FORCE_BEGIN/{f=1;next} /^# WIFI_FORCE_END/{f=0} f && /^CONFIG_[A-Za-z0-9_-]+=/{print $1}' "$FORCE_SRC" > "$FORCE_TMP"
+            ADDED=0; TOTAL=0
+            while IFS= read -r sym; do
+              [ -n "$sym" ] || continue
+              TOTAL=$((TOTAL + 1))
+              if ! grep -qE "^${sym}([[:space:]]|$)" .config; then
+                echo "$sym" >> .config
+                ADDED=$((ADDED + 1))
+              fi
+            done < "$FORCE_TMP"
+            rm -f "$FORCE_TMP"
+            if [ "$TOTAL" -eq 0 ]; then
+              echo "::error::WIFI_FORCE 区块为空，未开启任何无线符号"; exit 1
+            fi
+            echo "✅ 带 WiFi 机型：无线全量强制开启（清单 ${TOTAL} 项，本次补齐 ${ADDED} 项，不分机型状态）"
+            echo "::notice::WIFI_FORCE 生效：${PROFILE} 的 .config 已含全部 ${TOTAL} 个无线符号"
           fi
 
           echo "CONFIG_FILE=${CFG:-（纯上游）}" >> "$GITHUB_ENV"
@@ -849,7 +871,7 @@ jobs:
             echo "| 项目 | 详情 |"
             echo "|------|------|"
             echo "| 机型 | \`${PROFILE}\` |"
-            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi / 不带 WiFi） |"
+            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi 机型无线全量强制开启 / 不带 WiFi 不引入无线包） |"
             echo "| Subtarget | \`${SUBTARGET}\`（ZX279133 / ZX279132） |"
             echo "| 附加配置 | \`${CONFIG_FILE}\` |"
             echo "| 源码 | ${REPO_URL} |"

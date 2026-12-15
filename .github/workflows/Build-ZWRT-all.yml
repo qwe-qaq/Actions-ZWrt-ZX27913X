@@ -224,7 +224,7 @@ jobs:
             echo "| 项 | 值 |"
             echo "| --- | --- |"
             echo "| 分支 | \`${BRANCH}\` |"
-            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi / 不带 WiFi 配置已分开） |"
+            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi 机型无线全量强制开启） |"
             echo "| 机型数 | ${{ steps.aggregate.outputs.count }} |"
             echo "| run | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
             echo ""
