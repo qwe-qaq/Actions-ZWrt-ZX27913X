@@ -1,0 +1,277 @@
+name: Build ZWRT all (batch)
+
+# 批量构建：按 configs/profiles-next.txt（或 WiFi 分组清单）展开机型矩阵，每个机型一个 job
+# （复用 zwrt-build-reusable.yml，fail-fast: false），最后聚合到一个 Release。
+#
+# 与参考仓库 Build-PonWrt-all.yml 的区别：ZWRT 没有 configs/<profile>.config，
+# 机型矩阵来自按 WiFi 分组维护的机型清单，配置由可复用流程按 README 方式二现生成。
+
+on:
+  repository_dispatch:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'ZWRT 源码分支（决定机型清单）'
+        required: true
+        default: 'next'
+        type: choice
+        options:
+          - next
+      profiles:
+        description: '机型列表，逗号/空格/分号分隔；留空或 all = 该分组全部机型'
+        required: false
+        default: 'all'
+      wifi_group:
+        description: '按 WiFi 分组筛选机型（对应 configs/profiles-next-{wifi,nowifi}.txt）'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - wifi
+          - nowifi
+      auto_extra_config:
+        description: '按机型 WiFi 分组自动套用 extra-wifi.config / extra-nowifi.config'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - 'off'
+      max_parallel:
+        description: '并发机型数（1~20）'
+        required: false
+        default: 3
+        type: number
+      extra_config:
+        description: '可选 diffconfig 路径，如 configs/extra.config'
+        required: false
+        default: ''
+      prebuilt_host:
+        description: 'host 侧 Go/Rust/LLVM 用 runner 预编译'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      ignore_cache:
+        description: '忽略构建缓存强制重编'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      fw_ts_name:
+        description: 'sysupgrade 固件名加时间戳'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      prune_release:
+        description: '发布前清掉非本次产物的历史资产'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      count: ${{ steps.matrix.outputs.count }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build matrix
+        id: matrix
+        env:
+          BRANCH: ${{ github.event.inputs.branch || 'next' }}
+          PROFILES: ${{ github.event.inputs.profiles || 'all' }}
+          WIFI_GROUP: ${{ github.event.inputs.wifi_group || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          branch = os.environ.get('BRANCH') or 'next'
+          group = os.environ.get('WIFI_GROUP') or 'all'
+          raw = (os.environ.get('PROFILES') or 'all').strip()
+
+          suffix = '' if group == 'all' else f'-{group}'
+          listing = f'configs/profiles-{branch}{suffix}.txt'
+
+          def read(path):
+              with open(path, encoding='utf-8') as fp:
+                  return [l.strip() for l in fp if l.strip() and not l.lstrip().startswith('#')]
+
+          group_profiles = read(listing)
+          if raw in ('', 'all', 'ALL'):
+              profiles = group_profiles
+          else:
+              profiles = [p for p in re.split(r'[,;\s]+', raw) if p]
+              # 显式列表与所选分组取交集；不在组内的机型直接剔除并提示
+              dropped = [p for p in profiles if p not in group_profiles]
+              profiles = [p for p in profiles if p in group_profiles]
+              if dropped:
+                  print('::warning::以下机型不属于 ' + group + ' 分组，已从矩阵剔除: ' + ', '.join(dropped))
+
+          # 去重写进矩阵；机型存在性由可复用流程的 validate-config.sh 硬校验
+          profiles = list(dict.fromkeys(profiles))
+          if not profiles:
+              raise SystemExit('::error::机型矩阵为空（分组=' + group + '，清单=' + listing + '）')
+          for p in profiles:
+              if not re.fullmatch(r'[a-z0-9_-]+', p):
+                  raise SystemExit(f'::error::非法 profile: {p}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fp:
+              fp.write('matrix=' + json.dumps({'profile': profiles}, ensure_ascii=False) + '\n')
+              fp.write('count=' + str(len(profiles)) + '\n')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as fp:
+              fp.write('### 批量机型矩阵\n\n')
+              fp.write(f'- 分支: `{branch}` / WiFi 分组: `{group}` / 清单: `{listing}`\n')
+              fp.write(f'- 共 {len(profiles)} 个机型: ' + ', '.join(f'`{p}`' for p in profiles) + '\n')
+          print(f'✅ 矩阵已生成: {group} / {len(profiles)} 个机型（{listing}）')
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJson(github.event.inputs.max_parallel || '3') }}
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    # 每个机型一个独立 job：复用同一份构建主体，日志与产物互不干扰
+    uses: ./.github/workflows/zwrt-build-reusable.yml
+    secrets: inherit
+    with:
+      branch: ${{ github.event.inputs.branch || 'next' }}
+      profile: ${{ matrix.profile }}
+      extra_config: ${{ github.event.inputs.extra_config || '' }}
+      auto_extra_config: ${{ github.event.inputs.auto_extra_config || 'auto' }}
+      scope: firmware
+      prebuilt_host: ${{ github.event.inputs.prebuilt_host || 'true' }}
+      ignore_cache: ${{ github.event.inputs.ignore_cache || 'false' }}
+      release_backup: 'true'
+      # 批量模式由 publish job 统一发布，机型 job 只传 Artifact
+      upload_release: 'false'
+      fw_ts_name: ${{ github.event.inputs.fw_ts_name || 'true' }}
+      ssh: 'false'
+
+  publish:
+    needs: [prepare, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: ${{ github.event.inputs.branch || 'next' }}
+      PRUNE: ${{ github.event.inputs.prune_release || 'true' }}
+      WIFI_GROUP: ${{ github.event.inputs.wifi_group || 'all' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v5
+        continue-on-error: true
+        with:
+          pattern: ZWRT_firmware_*
+          path: artifacts
+
+      - name: Aggregate artifacts
+        id: aggregate
+        run: |
+          mkdir -p batch flat
+          COUNT=0
+          if [ -d artifacts ]; then
+            for d in artifacts/ZWRT_firmware_*; do
+              [ -d "$d" ] || continue
+              NAME="${d#artifacts/ZWRT_firmware_}"
+              [ -n "$(ls -A "$d" 2>/dev/null)" ] || continue
+              (cd artifacts && zip -rq "../batch/${NAME}.zip" "ZWRT_firmware_${NAME}")
+              # 平铺 sysupgrade 主固件，方便直接下载
+              find "$d" -maxdepth 1 -name '*-squashfs-sysupgrade*' -type f \
+                -exec cp -f {} flat/ \; 2>/dev/null || true
+              COUNT=$((COUNT + 1))
+            done
+          fi
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "✅ 聚合 ${COUNT} 个机型产物"
+          ls -lh batch flat 2>/dev/null | head -40
+
+      - name: Generate release notes
+        if: steps.aggregate.outputs.count != '0'
+        run: |
+          TAG="zwrt-batch-${BRANCH}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          {
+            echo "## ZWRT 批量自动编译固件"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 分支 | \`${BRANCH}\` |"
+            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi / 不带 WiFi 配置已分开） |"
+            echo "| 机型数 | ${{ steps.aggregate.outputs.count }} |"
+            echo "| run | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
+            echo ""
+            echo "每个机型一份完整目录 ZIP；\`flat/\` 之外另附平铺的 sysupgrade 主固件。"
+            echo "总包 \`OpenWrt_firmware_ALL_${GITHUB_RUN_ID}\` 见本 run 的 Artifacts。"
+            echo ""
+            echo "### 校验"
+            echo '```'
+            (cd batch && sha256sum *.zip 2>/dev/null)
+            echo '```'
+            echo ""
+            echo "> 刷机前请备份原厂 flash 与 PON / 校准数据；公开反馈请脱敏 SN / LOID / 公网 IP / MAC。"
+          } >> release.txt
+
+      - name: Prune old release assets
+        if: steps.aggregate.outputs.count != '0' && env.PRUNE == 'true'
+        continue-on-error: true
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || exit 0
+          # 本次白名单 = 新 ZIP + 平铺固件名
+          { (cd batch && ls -1 *.zip 2>/dev/null); (cd flat && ls -1 2>/dev/null); } | sort -u > /tmp/keep.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets -q '.assets[].name' 2>/dev/null > /tmp/old.txt || true
+          while IFS= read -r old; do
+            [ -n "$old" ] || continue
+            grep -qxF "$old" /tmp/keep.txt && continue
+            echo "删除旧资产: $old"
+            gh release delete-asset "$RELEASE_TAG" "$old" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+          done < /tmp/old.txt
+
+      - name: Upload batch release
+        if: steps.aggregate.outputs.count != '0'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          body_path: release.txt
+          make_latest: true
+          fail_on_unmatched_files: false
+          files: |
+            batch/*.zip
+            flat/*
+
+      - name: Upload ALL artifact
+        if: steps.aggregate.outputs.count != '0'
+        uses: actions/upload-artifact@v5
+        continue-on-error: true
+        with:
+          name: OpenWrt_firmware_ALL_${{ github.run_id }}
+          path: batch/
+          retention-days: 14

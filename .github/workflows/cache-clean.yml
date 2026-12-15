@@ -1,0 +1,142 @@
+name: Cache Clean (ZWRT)
+
+# 缓存日常清理与保活配套：
+#   rollover 每族只留最新一代（含 dl 由主流程自己按周滚动）
+#   backup   只清 Release cache-backup 的旧 .tzst
+#   prefix   删除指定前缀的全部 actions/cache 条目
+#   all      连 Release 备份一起删
+#   runs     清构建历史（保留 7 天 / 最少 10 次）
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '清理模式'
+        required: true
+        default: 'rollover'
+        type: choice
+        options:
+          - rollover
+          - backup
+          - prefix
+          - all
+          - runs
+      prefix:
+        description: 'prefix 模式要删的缓存前缀（留空 = 列出全部前缀供选择）'
+        required: false
+        default: ''
+  schedule:
+    # 每周一 04:20 UTC，固定走 rollover
+    - cron: '20 4 * * 1'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  SOURCE: fxfall-ZWRT
+  SUBTARGET: zx279133
+  CACHE_RELEASE: cache-backup
+  MODE: ${{ github.event.inputs.mode || 'rollover' }}
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: List cache prefixes
+        id: prefixes
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          dos2unix "$S" 2>/dev/null || true
+          : > "$RUNNER_TEMP/prefixes.txt"
+          for br in next; do
+            for hm in prebuilt source; do
+              REPO_BRANCH="$br" HOST_MODE="$hm" bash "$S" prefix \
+                | sed -n 's/^prefix=//p' | head -1 >> "$RUNNER_TEMP/prefixes.txt"
+            done
+          done
+          echo "=== 已有前缀族 ==="
+          cat "$RUNNER_TEMP/prefixes.txt"
+          echo "=== 当前缓存条目（前 40）==="
+          gh cache list -R "$GITHUB_REPOSITORY" --limit 40 2>/dev/null || true
+
+      - name: Run clean mode
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          MODE="$MODE"
+          PREFIX_IN='${{ github.event.inputs.prefix }}'
+          echo "模式: $MODE / 指定前缀: ${PREFIX_IN:-（无）}"
+
+          case "$MODE" in
+            rollover|all)
+              while IFS= read -r p; do
+                [ -n "$p" ] || continue
+                echo "===== 轮换 $p ====="
+                PREFIX="$p" KEY='' bash "$S" rollover || true
+              done < "$RUNNER_TEMP/prefixes.txt"
+              ;;
+          esac
+
+          case "$MODE" in
+            backup|all)
+              if gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+                  --json assets -q '.assets[].name' 2>/dev/null \
+                  | grep -E '^zwrt-.*\.tzst$|^zwrt-dl-' \
+                  | while read -r a; do
+                      echo "删除 Release 备份: $a"
+                      gh release delete-asset "$CACHE_RELEASE" "$a" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+                    done
+              else
+                echo "Release $CACHE_RELEASE 不存在，跳过"
+              fi
+              ;;
+          esac
+
+          case "$MODE" in
+            prefix|all)
+              if [ -n "$PREFIX_IN" ]; then
+                gh cache list -R "$GITHUB_REPOSITORY" --key "${PREFIX_IN}-" --limit 100 \
+                  --json id,key --jq '.[] | [.id,.key] | @tsv' 2>/dev/null \
+                  | while IFS=$'\t' read -r id k; do
+                      [ -n "$id" ] || continue
+                      echo "删除缓存: $k (id=$id)"
+                      gh cache delete "$id" -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+                    done
+              elif [ "$MODE" = 'prefix' ]; then
+                echo "::warning::prefix 模式没给前缀，只列出可选项，不删任何条目"
+              fi
+              ;;
+          esac
+
+          case "$MODE" in
+            runs)
+              echo "使用 delete-workflow-runs 清理构建历史（见下一步）"
+              ;;
+          esac
+
+      - name: Delete workflow runs
+        if: env.MODE == 'runs'
+        uses: Mattraks/delete-workflow-runs@v2
+        continue-on-error: true
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          retain_days: 7
+          keep_minimum_runs: 10
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Cache Clean — ${MODE}"
+            echo ""
+            echo '```text'
+            gh cache list -R "$GITHUB_REPOSITORY" --limit 40 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

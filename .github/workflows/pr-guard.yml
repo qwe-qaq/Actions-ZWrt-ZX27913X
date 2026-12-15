@@ -1,0 +1,159 @@
+name: PR Guard (ZFP slot lifecycle)
+
+# =============================================================
+# 面向 ZWRT next 分支（ZWRT v4.0 / ZFP V4.0）的 PR 静态门禁。
+#
+# 仓库规范要求：任何涉及 PPU 微码新增、扩容或热切换的开发与 PR，
+# 每次必须完整执行「登记 → 注册 → 销毁」三步生命周期闭环：
+#   1. 登记：核对四分区空闲池、填写 ZFP 指令槽申请表、同步更新台账与
+#            docs/new-device-and-pr-guide.md；严禁无账硬编码 PC / D-23+ 编号
+#   2. 注册：ZFP_<MOD>_PC / ZFP_<MOD>_WORDS 宏、4 指令对齐、防重叠防越界
+#            static_assert、-ESTALE 原子覆写 Hook PC
+#   3. 销毁：逆序摘钩、usleep_range(10, 20) 排空、100% 刷回 IDLE
+#            (0x0018000000000040ULL)，并通过实机 zwrt-ppu-selftest --all 核验
+#
+# CI 只能做静态提醒，无法替代实机自检；默认只给 warning + Summary 矩阵，
+# 把 env.STRICT 改成 'true' 即可升级为硬门禁。
+# =============================================================
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  STRICT: 'false'       # 'true' = 三步缺一即让 PR 失败
+  TZ: Asia/Shanghai
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Collect PR changes
+        id: collect
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/zwrt-guard"
+          OUT="$RUNNER_TEMP/zwrt-guard"
+          : > "$OUT/files.txt"
+          : > "$OUT/diff.txt"
+
+          if [ -n "$BASE_SHA" ]; then
+            git fetch -q --no-tags origin "$BASE_SHA" 2>/dev/null || true
+            git diff --name-only "$BASE_SHA...HEAD" > "$OUT/files.txt" 2>/dev/null || true
+            git diff "$BASE_SHA...HEAD" -- \
+              ':!*.md' ':!docs/*' > "$OUT/diff.txt" 2>/dev/null || true
+            git diff "$BASE_SHA...HEAD" >> "$OUT/diff.txt" 2>/dev/null || true
+          else
+            # workflow_dispatch / 无 PR 上下文：扫描工作树，只做提示
+            git ls-files > "$OUT/files.txt"
+          fi
+          printf '%s' "${PR_BODY:-}" > "$OUT/body.txt"
+
+          # 微码相关路径/符号关键词（宽松匹配，宁可多提醒不漏）
+          PATTERN='zfp|ZFP|ppu|PPU|zx279133-np\.c|zx279133\.h|patches-7\.3|instruction.slot|指令槽'
+          if grep -qEi "$PATTERN" "$OUT/files.txt"; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::PR 涉及 ZFP / PPU 微码相关改动，执行三步闭环检查"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::未检测到微码相关改动；仍需阅读 docs/new-device-and-pr-guide.md 再提交 PR"
+          fi
+          echo "改动文件数: $(grep -c '^' "$OUT/files.txt")"
+          grep -Ei "$PATTERN" "$OUT/files.txt" | head -30 || true
+
+      - name: Check three-step slot lifecycle
+        if: steps.collect.outputs.hit == 'true'
+        env:
+          GUARD_STRICT: ${{ env.STRICT }}
+        run: |
+          STRICT="${GUARD_STRICT:-false}"
+          OUT="$RUNNER_TEMP/zwrt-guard"
+          FILES=$(cat "$OUT/files.txt")
+          DIFF=$(cat "$OUT/diff.txt")
+          BODY=$(cat "$OUT/body.txt")
+          ALL="$DIFF
+          $BODY
+          $FILES"
+          MISS=0
+
+          # ---------------- 1. 登记 ----------------
+          REG_OK=0
+          if printf '%s\n' "$FILES" | grep -qEi 'new-device-and-pr-guide|instruction.slot|指令槽|slot.*(table|台账)|ZFP.*(申请|登记)'; then
+            REG_OK=1
+          fi
+          if printf '%s\n' "$BODY" | grep -qEi '登记|台账|申请表|四分区空闲池'; then
+            REG_OK=1
+          fi
+          REG_BAD=""
+          if printf '%s\n' "$DIFF" | grep -qE '^\+.*D-2[3-9][0-9]*|^\+.*D-[3-9][0-9]+'; then
+            REG_BAD="$REG_BAD 新增旧式 D-23+ 编号"
+          fi
+          if printf '%s\n' "$DIFF" | grep -qE '^\+.*(PC|pc)[[:space:]]*[:=][[:space:]]*(5[7-8][0-9]{2}|[6-7][0-9]{3}|8[0-1][0-9]{2})'; then
+            REG_BAD="$REG_BAD 疑似硬编码 < 8192 黄金预留区 PC"
+          fi
+
+          # ---------------- 2. 注册 ----------------
+          REGISTER_OK=0
+          printf '%s\n' "$DIFF" | grep -qE '^\+.*ZFP_[A-Z0-9_]+_(PC|WORDS)' && REGISTER_OK=1
+          HAS_ASSERT=$(printf '%s\n' "$DIFF" | grep -cE '^\+.*static_assert' || true)
+          HAS_ESTALE=$(printf '%s\n' "$DIFF" | grep -cE '^\+.*-ESTALE|ESTALE' || true)
+
+          # ---------------- 3. 销毁 ----------------
+          DESTROY_OK=0
+          HAS_IDLE=$(printf '%s\n' "$DIFF" | grep -cEi '^\+.*0x0018000000000040|^\+.*IDLE' || true)
+          HAS_DRAIN=$(printf '%s\n' "$DIFF" | grep -cE '^\+.*usleep_range\(10, ?20\)' || true)
+          if [ "$HAS_IDLE" -gt 0 ] && [ "$HAS_DRAIN" -gt 0 ]; then DESTROY_OK=1; fi
+
+          # ---------------- 输出矩阵 ----------------
+          {
+            echo "### ZFP 指令槽「登记 · 注册 · 销毁」闭环检查"
+            echo ""
+            echo "| 环节 | 结果 | 依据 |"
+            echo "| --- | --- | --- |"
+            echo "| 登记 | $([ "$REG_OK" = 1 ] && [ -z "$REG_BAD" ] && echo '✅' || echo '⚠️') | 台账/申请表/PR 描述；禁用 D-23+ 与黄金区硬编码 |"
+            echo "| 注册 | $([ "$REGISTER_OK" = 1 ] && [ "$HAS_ASSERT" -gt 0 ] && echo '✅' || echo '⚠️') | ZFP_<MOD>_PC / static_assert / -ESTALE（命中 $HAS_ESTALE） |"
+            echo "| 销毁 | $([ "$DESTROY_OK" = 1 ] && echo '✅' || echo '⚠️') | IDLE($HAS_IDLE) / usleep_range(10,20)($HAS_DRAIN) |"
+            echo ""
+            echo "> CI 只做静态提醒。实机请跑 \`zwrt-ppu-selftest --all\` / \`--all --json\` 并把输出贴进 PR。"
+            echo "> 补丁需满足 \`make target/linux/{clean,prepare} QUILT=\` 零 offset / 零 fuzz；"
+            echo "> 首版机型未完成闪存持久化与回退验证时，\`IMAGES :=\` 只能生成 \`initramfs.itb\`。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          note() {
+            if [ "$STRICT" = 'true' ]; then echo "::error::$1"; else echo "::warning::$1"; fi
+            MISS=$((MISS + 1))
+          }
+
+          [ "$REG_OK" = 1 ] || note "登记：未见 ZFP 指令槽申请表/台账或 docs/new-device-and-pr-guide.md 同步更新"
+          [ -z "$REG_BAD" ] || note "登记：$REG_BAD（非 13-bit CBR/BREG 直跳块严禁占入 < 8192 黄金预留区）"
+          [ "$REGISTER_OK" = 1 ] || note "注册：未见 ZFP_<MOD>_PC / ZFP_<MOD>_WORDS 宏注册"
+          [ "$HAS_ASSERT" -gt 0 ] || note "注册：未见防重叠/防越界 static_assert（PC % 4 == 0）"
+          [ "$HAS_ESTALE" -gt 0 ] || note "注册：未见 -ESTALE 原厂基线指令比对后原子覆写 Hook PC"
+          [ "$DESTROY_OK" = 1 ] || note "销毁：未见逆序摘钩 + usleep_range(10, 20) 排空 + 100% 刷回 IDLE(0x0018000000000040ULL)"
+
+          if printf '%s\n' "$BODY" | grep -q 'zwrt-ppu-selftest'; then
+            echo "✅ PR 描述含实机自检输出"
+          else
+            echo "::warning::PR 描述未含 zwrt-ppu-selftest --all / --all --json 报告（规范要求随 PR 附上）"
+          fi
+
+          if [ "$MISS" -eq 0 ]; then
+            echo "✅ 三步闭环静态检查全部通过（实机自检仍不可省）"
+          else
+            echo "共 $MISS 项待补（STRICT=$STRICT）"
+            [ "$STRICT" = 'true' ] && exit 1
+          fi
+          exit 0

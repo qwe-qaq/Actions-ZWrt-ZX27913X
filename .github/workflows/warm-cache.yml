@@ -1,0 +1,458 @@
+name: Warm Build Cache (ZWRT)
+
+# =============================================================
+# 预热「整体构建缓存」—— 与 zwrt-build-reusable.yml 共用
+# scripts/zwrt-cache.sh 的 key 算法，所以预热出来的和主流程要的
+# 永远是同一条线下的相邻代，主流程靠 restore-keys 前缀回退必定能取到。
+#
+#   一份缓存 = staging_dir/host* + staging_dir/tool* + .ccache
+#   两条通道同一份内容：actions/cache（快、7 天回收）+ Release（慢、永久）
+#
+#   用途：① 冷启动 —— 主流程第一次不必现编工具链
+#         ② 保活 —— 定时跑一次刷新 lastAccessedAt，避开 7 天回收
+# =============================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: '预热哪个分支（需与主流程一致，否则前缀对不上）'
+        required: true
+        default: 'next'
+        type: choice
+        options:
+          - next
+      host_mode:
+        description: 'host 侧 Go/Rust/LLVM 怎么来（必须与主流程一致，两种模式不共用缓存）'
+        required: false
+        default: 'prebuilt'
+        type: choice
+        options:
+          - prebuilt
+          - source
+          - both
+      force:
+        description: '忽略已有缓存，强制重编（会覆盖同一提交号那代）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      release_backup:
+        description: '同时存一份到 Release 备份'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  schedule:
+    # 每周一 03:17 UTC —— 兼作缓存保活
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: write
+  actions: write
+
+env:
+  BUILD_ROOT: /workdir
+  CACHE_ROOT: /workdir/openwrt
+  CACHE_RELEASE: cache-backup
+  SOURCE: fxfall-ZWRT
+  REPO_URL: https://github.com/fxfall/ZWRT
+  SUBTARGET: zx279133
+  USE_CCACHE: 'false'
+  CCACHE_MAXSIZE: 2G
+  TZ: Asia/Shanghai
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RELEASE_BACKUP: ${{ github.event.inputs.release_backup == 'false' && 'false' || 'true' }}
+  FORCE_REBUILD: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
+  IGNORE_CACHE: ${{ github.event.inputs.force == 'true' && 'true' || 'false' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Build matrix
+        id: matrix
+        run: |
+          BIN="${{ github.event.inputs.branch }}"
+          MIN="${{ github.event.inputs.host_mode }}"
+          # 定时触发没有 inputs → 预热 next，且只跑预编译
+          [ -z "$BIN" ] && BIN='next'
+          [ -z "$MIN" ] && MIN='prebuilt'
+          case "$BIN" in
+            next) BL='["next"]' ;;
+            *)    echo "::warning::未知 branch=$BIN，按 next 预热"; BL='["next"]' ;;
+          esac
+          case "$MIN" in
+            source)  HM='["source"]' ;;
+            both)    HM='["prebuilt","source"]' ;;
+            *)       HM='["prebuilt"]' ;;
+          esac
+          echo "matrix={\"branch\":$BL,\"host_mode\":$HM}" >> "$GITHUB_OUTPUT"
+          echo "分支列表 : $BL"
+          echo "host 模式: $HM"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      fail-fast: false
+      max-parallel: 2
+    env:
+      REPO_BRANCH: ${{ matrix.branch }}
+      HOST_MODE: ${{ matrix.host_mode }}
+      PREBUILT_HOST: ${{ matrix.host_mode == 'prebuilt' && 'true' || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # 与主流程保持同一套依赖，避免「主流程能编、预热编不出来」
+      - name: Free disk space & init build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/lib/jvm \
+            /usr/local/share/powershell /usr/share/swift 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile && sudo swapon /swapfile
+
+          sudo -E apt-get -yqq update
+          sudo -E apt-get -yqq install \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd 2>/dev/null || true
+          sudo -E apt-get -yqq install golang-go rustup \
+            libclang-dev libbpf-dev lld 2>/dev/null || \
+            echo "::warning::runner 工具链未装全，host 加速会部分失效"
+          which rustup >/dev/null 2>&1 && {
+            rustup toolchain install stable --profile minimal 2>/dev/null || true
+            rustup default stable 2>/dev/null || true
+          }
+          if [ -x "$GITHUB_WORKSPACE/scripts/init_build_environment.sh" ]; then
+            bash "$GITHUB_WORKSPACE/scripts/init_build_environment.sh" || true
+          else
+            sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.org/init_build_environment.sh)' || true
+          fi
+          sudo -E apt-get -yqq autoremove --purge
+          sudo -E apt-get -yqq clean
+          sudo -E timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown "$USER":"$USER" /workdir
+          df -hT /workdir; free -h
+
+      - name: Clone source code
+        run: |
+          cd "$BUILD_ROOT"
+          git clone "$REPO_URL" -b "$REPO_BRANCH" --single-branch --depth=1 openwrt
+          ln -sf "$CACHE_ROOT" "$GITHUB_WORKSPACE/openwrt"
+          cd openwrt && mkdir -p .ccache && echo "commit: $(git rev-parse --short HEAD)"
+
+      # key / 恢复 / 恢复后处理：与主流程逐字同源
+      - name: Compute cache key
+        id: cache-key
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
+          dos2unix "$S" 2>/dev/null || true
+          chmod +x "$S"
+          bash "$S" key "$CACHE_ROOT"
+
+      - name: Restore build cache
+        id: cache-restore
+        if: env.IGNORE_CACHE != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.cache-key.outputs.key }}
+          restore-keys: ${{ steps.cache-key.outputs.prefix }}-
+          path: |
+            ${{ env.CACHE_ROOT }}/.ccache
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      - name: Restore cache from Release backup
+        id: release-restore
+        if: >-
+          env.IGNORE_CACHE != 'true'
+          && env.RELEASE_BACKUP == 'true'
+          && steps.cache-restore.outputs.cache-matched-key == ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$CACHE_ROOT"
+          PREFIX="${{ steps.cache-key.outputs.prefix }}"
+          if ! gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          ASSET=$(gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+                    --json assets -q '.assets[] | "\(.createdAt) \(.name)"' 2>/dev/null \
+                  | grep " ${PREFIX}-" | sort -r | head -1 | awk '{print $2}')
+          if [ -z "$ASSET" ]; then
+            echo "restored=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "从 Release 取备份: $ASSET"
+          which unzstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
+          if gh release download "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" -p "$ASSET" -D . \
+             && bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" unpack "$CACHE_ROOT" "./$ASSET"; then
+            rm -f "./$ASSET"
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+            echo "restored_key=${ASSET%.tzst}" >> "$GITHUB_OUTPUT"
+            echo "✅ 已从 Release 备份恢复: $ASSET"
+          else
+            rm -f "./$ASSET"
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release 备份恢复失败，走真编译"
+          fi
+
+      - name: Prepare restored build cache
+        if: >-
+          env.IGNORE_CACHE != 'true'
+          && (steps.cache-restore.outputs.cache-matched-key != ''
+              || steps.release-restore.outputs.restored == 'true')
+        env:
+          CACHE_EXACT: ${{ (steps.cache-restore.outputs.cache-hit == 'true' || (steps.release-restore.outputs.restored_key != '' && steps.release-restore.outputs.restored_key == steps.cache-key.outputs.key)) && 'true' || 'false' }}
+        run: |
+          cd "$CACHE_ROOT"
+          echo "actions/cache 恢复自: ${{ steps.cache-restore.outputs.cache-matched-key || '（无）' }}"
+          bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" prepare "$CACHE_ROOT"
+
+      - name: Update & install feeds
+        run: |
+          cd "$CACHE_ROOT"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # 缓存与机型无关（key/前缀都不含 profile），这里只需一个能通过
+      # defconfig 的合法配置。取「不带 WiFi」清单第一个机型打底，
+      # 保证预热配置与两组附加 diffconfig 都无关、最干净。
+      - name: Load configuration
+        run: |
+          cd "$CACHE_ROOT"
+          PROFILE=$(grep -vE '^\s*(#|$)' "$GITHUB_WORKSPACE/configs/profiles-${REPO_BRANCH}-nowifi.txt" | head -1)
+          [ -n "$PROFILE" ] || PROFILE=zte_zxslc-sr1010
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}=y
+          EOF
+          echo "✅ 预热打底机型: $PROFILE（不进缓存 key）"
+
+      - name: Prepare host toolchain (Go / BPF / Python)
+        if: env.PREBUILT_HOST == 'true'
+        continue-on-error: true
+        run: |
+          cd "$CACHE_ROOT"
+          S="$GITHUB_WORKSPACE/scripts/prepare-build-host.sh"
+          [ -f "$S" ] || { echo "::warning::缺 $S"; exit 0; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$CACHE_ROOT"
+
+      - name: Prepare Rust toolchain (prebuilt)
+        if: env.PREBUILT_HOST == 'true'
+        continue-on-error: true
+        run: |
+          cd "$CACHE_ROOT"
+          S="$GITHUB_WORKSPACE/scripts/prepare-rust.sh"
+          [ -f "$S" ] || { echo "::warning::缺 $S"; exit 0; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$CACHE_ROOT"
+
+      - name: Re-run defconfig
+        run: |
+          cd "$CACHE_ROOT"
+          S="$GITHUB_WORKSPACE/scripts/defconfig.sh"
+          [ -f "$S" ] || { echo "::error::缺 $S"; exit 1; }
+          dos2unix "$S" 2>/dev/null || true
+          bash "$S" "$CACHE_ROOT"
+          if [ "${PREBUILT_HOST:-true}" = "true" ]; then
+            for k in GOLANG_EXTERNAL_BOOTSTRAP_ROOT BPF_TOOLCHAIN_HOST; do
+              grep -q "^CONFIG_${k}=" .config \
+                && echo "✅ $k 保留" \
+                || echo "::warning::$k 在 defconfig 后消失 —— host 加速未生效，会退回源码编译"
+            done
+          fi
+
+      # 只有真没命中才编；命中（含前缀回退 / Release 恢复）就整段跳过
+      - name: Download toolchain sources
+        if: >-
+          env.IGNORE_CACHE == 'true'
+          || (steps.cache-restore.outputs.cache-matched-key == ''
+              && steps.release-restore.outputs.restored != 'true')
+        run: |
+          cd "$CACHE_ROOT"
+          for i in 1 2 3; do
+            echo "===== 第 $i 次尝试: tools/toolchain download ====="
+            make tools/download toolchain/download -j8 && break
+            sleep 5
+          done
+          find dl -size -1024c -type f -exec rm -f {} \; 2>/dev/null || true
+          echo "dl 目录共 $(ls -1 dl 2>/dev/null | wc -l) 个文件"
+
+      - name: Build tools & toolchain
+        id: toolchain
+        if: >-
+          env.IGNORE_CACHE == 'true'
+          || (steps.cache-restore.outputs.cache-matched-key == ''
+              && steps.release-restore.outputs.restored != 'true')
+        run: |
+          cd "$CACHE_ROOT"
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s || {
+            echo "::error::tools 编译失败"; exit 1; }
+          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s || {
+            echo "::error::toolchain 编译失败"; exit 1; }
+          mkdir -p tmp && echo 1 > tmp/.build
+
+      - name: Build host go/rust from source
+        id: host-src
+        if: >-
+          env.PREBUILT_HOST != 'true'
+          && (env.IGNORE_CACHE == 'true'
+              || (steps.cache-restore.outputs.cache-matched-key == ''
+                  && steps.release-restore.outputs.restored != 'true'))
+        timeout-minutes: 200
+        run: |
+          cd "$CACHE_ROOT"
+          JOBS=$(nproc)
+          for p in golang-bootstrap golang rust; do
+            rel=$(find -L package -maxdepth 4 -type d -name "$p" 2>/dev/null | head -1)
+            [ -z "$rel" ] && { echo "::warning::树里没有 $p，跳过"; continue; }
+            echo "===== make $rel/host/compile ====="
+            make "$rel/download" >/dev/null 2>&1 || true
+            make "$rel/host/compile" -j"$JOBS" || make "$rel/host/compile" -j1 V=s || \
+              echo "::warning::$p host 编译失败（其余继续）"
+          done
+          # 预热完立刻冻结 build_dir 的 host 戳，否则主流程仍会自举 go/rust
+          bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" freeze "$CACHE_ROOT" || true
+
+      - name: Save build cache
+        if: >-
+          success()
+          && steps.cache-restore.outputs.cache-hit != 'true'
+          && (steps.toolchain.outcome == 'success' || steps.host-src.outcome == 'success')
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.key }}
+          path: |
+            ${{ env.CACHE_ROOT }}/.ccache
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      - name: Save cache to Release backup
+        if: >-
+          env.RELEASE_BACKUP == 'true'
+          && success()
+          && steps.cache-restore.outputs.cache-hit != 'true'
+          && (steps.toolchain.outcome == 'success' || steps.host-src.outcome == 'success')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$CACHE_ROOT"
+          KEY="${{ steps.cache-key.outputs.key }}"
+          PREFIX="${{ steps.cache-key.outputs.prefix }}"
+          TARBALL="${KEY}.tzst"
+          which zstd >/dev/null 2>&1 || sudo -E apt-get -yqq install zstd >/dev/null 2>&1 || true
+          if ! bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" pack "$CACHE_ROOT" "$CACHE_ROOT/$TARBALL"; then
+            echo "::warning::打包失败，跳过 Release 备份"; exit 0
+          fi
+          SZ=$(stat -c%s "$TARBALL")
+          if [ "$SZ" -gt 2000000000 ]; then
+            echo "::warning::${SZ} 字节超过 2 GiB，跳过备份"; rm -f "$TARBALL"; exit 0
+          fi
+          gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+              --title "Build Cache Backup" \
+              --notes "ZWRT 构建缓存的长期备份，由 build-zwrt / warm-cache 自动维护，请勿手动删除。" \
+              --latest=false || true
+          gh release upload "$CACHE_RELEASE" "$TARBALL" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release view "$CACHE_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --json assets -q '.assets[] | "\(.createdAt) \(.name)"' 2>/dev/null \
+            | grep " ${PREFIX}-" | awk '{print $2}' | grep -vx "$TARBALL" \
+            | while read -r old; do
+                echo "删除旧备份: $old"
+                gh release delete-asset "$CACHE_RELEASE" "$old" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+              done
+          rm -f "$TARBALL"
+
+      - name: Cache status
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build-reports"
+          REPORT_DIR="$GITHUB_WORKSPACE/build-reports" \
+            bash "$GITHUB_WORKSPACE/scripts/zwrt-cache.sh" status "$CACHE_ROOT"
+
+      - name: Upload cache report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v5
+        with:
+          name: warm-cache-${{ matrix.branch }}-${{ matrix.host_mode }}-${{ github.run_attempt }}
+          path: ${{ github.workspace }}/build-reports/
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Warm Cache — ${{ matrix.branch }} / ${{ matrix.host_mode }}"
+            echo ""
+            echo "- key: \`${{ steps.cache-key.outputs.key }}\`"
+            echo "- actions/cache 命中: ${{ steps.cache-restore.outputs.cache-matched-key || '无' }}"
+            echo "- Release 备份恢复: ${{ steps.release-restore.outputs.restored || 'false' }}"
+            echo "- 编译工具链: ${{ steps.toolchain.outcome }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 与主流程同一个轮换动作，预热跑完也顺手清一次
+  cache-rollover:
+    name: Roll build cache (${{ matrix.branch }} / ${{ matrix.host_mode }})
+    needs: [prepare, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+      fail-fast: false
+    concurrency:
+      group: zwrt-cache-rollover-${{ github.ref }}-${{ matrix.branch }}-${{ matrix.host_mode }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SOURCE: fxfall-ZWRT
+      REPO_BRANCH: ${{ matrix.branch }}
+      SUBTARGET: zx279133
+      HOST_MODE: ${{ matrix.host_mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Roll cache generations
+        continue-on-error: true
+        run: |
+          S="$GITHUB_WORKSPACE/scripts/zwrt-cache.sh"
+          dos2unix "$S" 2>/dev/null || true
+          PREFIX=$(bash "$S" prefix | sed -n 's/^prefix=//p' | head -1)
+          echo "PREFIX=$PREFIX"
+          [ -n "$PREFIX" ] || { echo "::warning::算不出前缀，跳过"; exit 0; }
+          PREFIX="$PREFIX" KEY='' bash "$S" rollover
