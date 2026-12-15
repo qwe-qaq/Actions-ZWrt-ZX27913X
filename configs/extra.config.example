@@ -1,0 +1,20 @@
+# ZWRT 可选附加 diffconfig —— 索引说明
+#
+# 配置已按「带 WiFi / 不带 WiFi」拆成两份独立文件：
+#   configs/extra-wifi.config     带 WiFi 机型（WIFI_FORCE 全量无线符号，一律开启）
+#   configs/extra-nowifi.config   不带 WiFi 机型（纯路由/光猫通用诊断工具）
+# 机型归属见 configs/profiles-next-wifi.txt / profiles-next-nowifi.txt。
+#
+# 默认无需手填：build-zwrt.yml / Build-ZWRT-all.yml 的
+# auto_extra_config=auto 会按机型分组自动套用对应那份。
+# 想完全用上游纯净配置，把 auto_extra_config 设为 off 即可。
+#
+# 想自定义：复制其中一份为 configs/extra.config，改完在 extra_config 输入里
+# 填 configs/extra.config（显式指定优先于自动套用）。
+#
+# ⚠ 只写「与基座的差异」，其余交给标准 ImmortalWrt defconfig 展开；
+#   机型符号由流程按 README 方式二生成，请勿在此重复写。
+# ⚠ 不带 WiFi 机型不要写 kmod-mt7915e / kmod-ath12k / wpad-openssl /
+#   zte-wlan-caldata 等无线包。
+# ⚠ 带 WiFi 机型的无线由 WIFI_FORCE 区块全量开启，流程会强制补齐进 .config，
+#   自定义配置里无需（也不应）再按机型挑驱动栈。

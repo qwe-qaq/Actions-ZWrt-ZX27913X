@@ -1,5 +1,9 @@
 # Actions-ZWRT — ZWRT 云编译流程
 
+把 [qwe-qaq/Actions-OpenWrt-AN758X](https://github.com/qwe-qaq/Actions-OpenWrt-AN758X/tree/main) 的云编译流程，改写为面向 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 的 GitHub Actions 工作流。
+
+ZWRT 是标准 ImmortalWrt 树（`v25.12.1` + Linux 7.3.8，`zte/zx279133` subtarget，兼容 ZX279133 / ZX279132），README 明确说明**无需额外脚本或自定义 defconfig**，`make menuconfig` 选机型即可出固件。因此本流程保留了参考仓库的「滚动缓存 + 预热 + 配置闭环校验 + 日志聚合 + 滚动 Release」骨架，把与 Airoha ponwrt 绑定的部分全部替换掉。
+
 ## 目录结构
 
 ```
@@ -20,11 +24,28 @@ scripts/
   rust-prebuilt.mk          跳过 rust 自举的 HostBuild 覆盖
   patch-cargo-offline.sh    放宽 cargo --offline/--frozen
 configs/
+  profiles-next.txt            next 分支全量机型清单（16 个）
   profiles-next-wifi.txt       带 WiFi 机型（8 个）
   profiles-next-nowifi.txt     不带 WiFi 机型（8 个）
   extra-wifi.config          带 WiFi 机型专用 diffconfig
   extra-nowifi.config        不带 WiFi 机型专用 diffconfig
+  extra.config.example       自定义配置的索引说明
 ```
+
+## 与参考流程的对应关系
+
+| 参考（AN758X / ponwrt） | 本流程（ZWRT） |
+| --- | --- |
+| 源站 fork / pbs05/ponwrt，分支 master | 固定 `fxfall/ZWRT`，分支 `next` 进缓存前缀 |
+| SoC `an7581` / `an7583` 选择 | 固定 `CONFIG_TARGET_zte_zx279133`（两个 SoC 共用 subtarget），机型不进缓存 key |
+| 12 份 `configs/<profile>.config` diffconfig | 按 ZWRT README「方式二」现生成最小 `.config`，可选 `extra_config` 追加差异 |
+| `CONFIG_TARGET_DEVICE_airoha_${SOC}_DEVICE_${PROFILE}` | `CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}` |
+| `diy-part1.sh` / `diy-part2.sh` / FTTR 私库 / 加密增强 | 全部移除；可选 `configs/extra.config` 与 `files/` 覆盖 |
+| PON 关键包 / 状态插件 / LED 校验 | NPU / SEC / 控制包与 `DEVICE_PACKAGES` 闭环校验（`validate-config.sh`） |
+| `ponwrt-<源站>-<分支>-<SoC>-<host_mode>-<commit>` | `zwrt-<源站>-<分支>-<subtarget>-<host_mode>-<commit>` |
+| Release 滚动 tag `ponwrt-...` | `zwrt-zx279133-<profile>-<host_mode>-<branch>` |
+
+保留下来的核心机制：双通道缓存（actions/cache + Release `cache-backup`）、`-early` 早期保存、`freeze` 冻结 build_dir host 戳、`prepare` 刷新非 target 戳、`CACHE_EXACT` 判定、旧代 rollover、dl 按周缓存、编译失败日志聚合与 artifact、sysupgrade 文件名时间戳、滚动 Release + 自动清理旧 run / 旧 tag。
 
 ## 部署
 
@@ -49,10 +70,10 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 
 | 输入 | 默认 | 说明 |
 | --- | --- | --- |
-| `branch` | next | ZWRT v4.0（ZFP V4.0）|
+| `branch` | next | ZWRT v4.0（ZFP V4.0）主线；master 分支已删除 |
 | `profile` | zte_g7615av5 | 机型 `Target Profile`，清单见 `configs/profiles-next.txt` |
 | `extra_config` | 空 | 自定义 diffconfig 路径，显式指定优先于自动套用 |
-| `auto_extra_config` | auto | 按机型 WiFi 分组自动套 `extra-wifi.config` / `extra-nowifi.config`；`off` = 纯上游配置 |
+| `auto_extra_config` | auto | 按机型 WiFi 分组自动套 `extra-wifi.config` / `extra-nowifi.config`；`off` = 纯上游配置（带 WiFi 机型仍会强制开启无线） |
 | `scope` | firmware | `toolchain-only` 只建缓存、不出固件 |
 | `prebuilt_host` | true | `false` = Go/Rust/LLVM 从源码编译，首次 +1.5~2.5 小时 |
 | `ignore_cache` | false | 跳过恢复强制重编，仍会存新一代 |
@@ -72,12 +93,19 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 | 带 WiFi | 8 | `configs/extra-wifi.config` | `zte_g7615av5`（MT7916 Wi-Fi 6）、`zte_g7715v5`（QCN9224 Wi-Fi 7） |
 | 不带 WiFi | 8 | `configs/extra-nowifi.config` | `zte_zxslc-sr1010`、`star_sg350h`、`zte_f7005tv3` |
 
-**为什么这样拆**：ZWRT README 明确「默认内置原生 `mt76` 的机型已默认装配 `kmod-mt7915e` + `kmod-mt7916-firmware` + `wpad-openssl` + `zte-wlan-caldata`，无需额外勾选」，无线驱动由各机型 `DEVICE_PACKAGES` 自动装配。所以带 WiFi 配置**不重复写驱动包**，只放无线调试工具（`iw` / `iwinfo`）；不带 WiFi 配置**完全不出现无线符号**，只放通用诊断工具（`tcpdump` / `iperf3` / `ethtool-full` / `i2c-tools` / UBI/NAND 工具）。给错组会触发 `validate-config.sh` 的分组一致性 warning。
+**规则（按当前要求）**：带 WiFi 分组的机型，无线**一律开启，不管机型实测状态正常还是不正常**，不做机型特判。`configs/extra-wifi.config` 的 `WIFI_FORCE` 区块列出全量无线符号（`kmod-mac80211` / `kmod-cfg80211` / `kmod-mt7915e` / `kmod-mt7916-firmware` / `kmod-ath12k` / `ath12k-firmware-qcn9274` / `wpad-openssl` / `zte-wlan-caldata` / `iw` / `iwinfo`），由「Generate .config」步骤无条件补齐进 `.config` —— 即使 `auto_extra_config=off` 或用了自定义 `extra_config` 也照样生效。
 
-三个特例：
+不带 WiFi 配置**完全不出现无线符号**，只放通用诊断工具（`tcpdump` / `iperf3` / `ethtool-full` / `i2c-tools` / UBI/NAND 工具）。给错组会触发 `validate-config.sh` 的分组一致性 warning。
 
+⚠ 已知后果（要求如此，接受）：给不对应硬件的机型写 `=y`，`make defconfig` 会静默剔除并报 `WARNING:`，个别符号可能把另一套无线栈拉进镜像。CI 侧不做机型级裁剪，最终以 defconfig 展开后的 `.config` 为准。
 
-想自定义：复制一份改名为 `configs/extra.config`，在 `extra_config` 里填该路径（显式指定优先）；想完全用上游纯净配置，`auto_extra_config=off` 即可。批量构建选 `wifi_group=wifi` / `nowifi` 只编对应那一组，且显式 `profiles` 列表会与所选分组取交集并提示被剔除的机型。
+细节说明：
+
+- **不再做机型特判**：`skyworth_sk-d849n-cu`（按需启用）、`zte_g7715v5`（Wi-Fi 7 / ath12k）、仅产 `initramfs.itb` 的机型等，一律套同一份 `WIFI_FORCE` 全量清单。
+- `zte_g7615`、`zte_g7715v5`、`zte_f7615mv3` 等仅产 `initramfs.itb`，属带 WiFi 组但没有 sysupgrade 固件，时间戳脚本会提示而不改名。
+- 新增机型若没登记进 `profiles-next-wifi.txt` / `profiles-next-nowifi.txt`，流程按「不带 WiFi」处理并给 warning，同时提示补登清单（全量清单也要同步）。
+
+想自定义：复制一份改名为 `configs/extra.config`，在 `extra_config` 里填该路径（显式指定优先）；想关掉自动附加配置用 `auto_extra_config=off`（带 WiFi 机型的无线强制补齐不受影响）。批量构建选 `wifi_group=wifi` / `nowifi` 只编对应那一组，且显式 `profiles` 列表会与所选分组取交集并提示被剔除的机型。
 
 ## 构建流程（zwrt-build-reusable.yml）
 
@@ -88,6 +116,7 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 → 恢复缓存（actions/cache → Release 备份）→ prepare（刷新 stamp / tmp/.build）
 → 恢复 dl 周缓存 → feeds update/install
 → 判定 WiFi 分组 → 生成 .config（README 方式二）+ 自动/显式附加配置 + files 覆盖
+→ 带 WiFi 机型按 WIFI_FORCE 区块强制补齐无线全量符号（不分机型状态）
 → prepare host（Go/BPF/Python、Rust）→ cargo 离线补丁
 → make defconfig + validate-config.sh 闭环校验
 → tools/toolchain download + install（缓存命中则跳过）→ -early 保存缓存
@@ -104,6 +133,7 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 - **机型**：`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y` 与 `tmp/.targetinfo` 里的 `Target-Profile: DEVICE_<profile>` 双重校验；机型名写错或分支不匹配在编译前就失败。
 - **关键包**：`kmod-zte-npu`、`kmod-zte-fnoffload`、`zte-core`、`zx-sec-ctl`、`kmod-npu-tun`、`kmod-nf-flow`、`kmod-nft-offload` 必须仍在 `.config`（由 `target/linux/zte/image/Config.in` 与 `target.mk` 自动 select，defconfig 静默剔除时提前点名）。
 - **DEVICE_PACKAGES 闭环**：解析 `tmp/.targetinfo` 的 `Target-Profile-Packages`，处理 `-pkg` 减项、`pkg:variant`、`~pkg`，符号整个缺失就失败，避免镜像组装阶段才报缺包。
+- **WiFi 分组一致性**：不带 WiFi 机型的 `.config` 若出现 `kmod-mt7915e` / `kmod-ath12k` / `wpad-openssl` 等无线包 → warning；带 WiFi 机型 defconfig 后一个核心无线符号都检不出 → 提示「CI 已强制写入但被上游剔除」，可核对 `.targetinfo` 与 defconfig 的 `WARNING:` 汇总。只提醒不硬失败。
 - **ZFP 自检链路**：`next` 分支提示 `/usr/sbin/zwrt-ppu-selftest`；CI 只做静态验收，实机必须跑 `zwrt-ppu-selftest --all` / `--all --json`。
 
 ## PR 门禁（pr-guard.yml）

@@ -156,8 +156,10 @@ fi
 
 # ---------------------------------------------------------------
 # 4) WiFi 分组一致性
-#    ZWRT 的无线驱动由各机型 DEVICE_PACKAGES 自动装配；这里只做「串组」提醒，
-#    不硬失败 —— 用户可能有意给某机型加无线调试包。
+#    规则：带 WiFi 分组机型的无线一律开启（Generate .config 已无条件补齐
+#    WIFI_FORCE 全量符号），不带 WiFi 分组不得出现无线包。
+#    这里只做「串组 / 被剔除」提醒，不硬失败 —— defconfig 是否保留
+#    符号由上游源码与机型决定，CI 侧不做机型级裁剪。
 #    单一数据源是 configs/profiles-<branch>-{wifi,nowifi}.txt。
 # ---------------------------------------------------------------
 if [ -n "$WIFI_GROUP" ]; then
@@ -178,16 +180,16 @@ if [ -n "$WIFI_GROUP" ]; then
       fi
       ;;
     wifi)
-      # 两类无线栈各自的关键包：mt76 与 ath12k，命中任一即认为装配正常
+      # CI 侧已无条件写入 WIFI_FORCE 全量符号；这里看 defconfig 展开后的存活情况
       CORE="kmod-mt7915e kmod-ath12k wpad-openssl"
       N=0
       for p in $CORE; do
         has_pkg "$p" y && N=$((N + 1))
       done
       if [ "$N" -eq 0 ]; then
-        echo "::warning::带 WiFi 机型未检出 mt76 / ath12k 驱动符号"
-        echo "::warning:: · 多数带 WiFi 机型由 DEVICE_PACKAGES 自动装配，可核对 .targetinfo 的 Target-Profile-Packages"
-        echo "::warning:: · skyworth_sk-d849n-cu 需在 extra-wifi.config 取消注释原生 mt76 四件套（流程已自动解开）"
+        echo "::warning::defconfig 后未检出 mt76 / ath12k 核心驱动符号"
+        echo "::warning:: · CI 侧已强制写入 WIFI_FORCE 全量无线符号，被剔除属上游机型/源码行为，不做机型特判"
+        echo "::warning:: · 可核对 tmp/.targetinfo 的 Target-Profile-Packages 与 defconfig 的 WARNING: 汇总"
       else
         echo "✅ 带 WiFi 机型无线栈已装配（命中 ${N} 个核心符号）"
       fi
