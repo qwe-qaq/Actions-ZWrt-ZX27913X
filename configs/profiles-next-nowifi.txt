@@ -1,0 +1,10 @@
+# ZWRT next 分支（v4.0 / ZFP V4.0）· 不带 WiFi 机型（8 个）
+# 纯路由 / 无 WiFi 光猫集合；主线新增的两个机型都带 MT7916，不在本清单。
+zte_zxslc-sr1010
+zte_zxslc-sr1010-max
+star_sg350h
+cmdc_hx5-9salite
+zte_f7005mv3
+zte_f7005tv3
+skyworth_sk-d840n
+zte_f7015uv3b
