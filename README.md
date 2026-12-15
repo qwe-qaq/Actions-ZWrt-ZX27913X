@@ -76,9 +76,6 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 
 三个特例：
 
-- `skyworth_sk-d849n-cu` 是唯一「按需启用原生 mt76」的机型。选它且 `auto_extra_config=auto` 时，流程会自动把 `extra-wifi.config` 里注释掉的四件套解开（`CONFIG_PACKAGE_kmod-mt7915e` 等），无需手改配置。
-- `zte_g7615`、`zte_g7715v5`、`zte_f7615mv3` 等仅产 `initramfs.itb`，属带 WiFi 组但没有 sysupgrade 固件，时间戳脚本会提示而不改名。
-- 新增机型若没登记进 `profiles-next-wifi.txt` / `profiles-next-nowifi.txt`，流程按「不带 WiFi」处理并给 warning，同时提示补登清单（全量清单也要同步）。
 
 想自定义：复制一份改名为 `configs/extra.config`，在 `extra_config` 里填该路径（显式指定优先）；想完全用上游纯净配置，`auto_extra_config=off` 即可。批量构建选 `wifi_group=wifi` / `nowifi` 只编对应那一组，且显式 `profiles` 列表会与所选分组取交集并提示被剔除的机型。
 
@@ -107,7 +104,6 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 - **机型**：`CONFIG_TARGET_zte_zx279133_DEVICE_<profile>=y` 与 `tmp/.targetinfo` 里的 `Target-Profile: DEVICE_<profile>` 双重校验；机型名写错或分支不匹配在编译前就失败。
 - **关键包**：`kmod-zte-npu`、`kmod-zte-fnoffload`、`zte-core`、`zx-sec-ctl`、`kmod-npu-tun`、`kmod-nf-flow`、`kmod-nft-offload` 必须仍在 `.config`（由 `target/linux/zte/image/Config.in` 与 `target.mk` 自动 select，defconfig 静默剔除时提前点名）。
 - **DEVICE_PACKAGES 闭环**：解析 `tmp/.targetinfo` 的 `Target-Profile-Packages`，处理 `-pkg` 减项、`pkg:variant`、`~pkg`，符号整个缺失就失败，避免镜像组装阶段才报缺包。
-- **WiFi 分组一致性**：不带 WiFi 机型的 `.config` 若出现 `kmod-mt7915e` / `kmod-ath12k` / `wpad-openssl` 等无线包 → warning；带 WiFi 机型若连一个核心无线符号都检不出 → 提示核对 `DEVICE_PACKAGES` 或 SK-D849N CU 专块。只提醒不硬失败。
 - **ZFP 自检链路**：`next` 分支提示 `/usr/sbin/zwrt-ppu-selftest`；CI 只做静态验收，实机必须跑 `zwrt-ppu-selftest --all` / `--all --json`。
 
 ## PR 门禁（pr-guard.yml）
