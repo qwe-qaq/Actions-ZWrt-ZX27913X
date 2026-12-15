@@ -45,7 +45,7 @@ on:
         required: false
         default: ''
       auto_extra_config:
-        description: '按机型 WiFi 分组自动套用 extra-wifi.config / extra-nowifi.config（off = 纯上游配置；带 WiFi 机型仍强制开启无线）'
+        description: '按机型分组自动套用 extra-{wifi6,wifi7,nowifi}.config（off = 纯上游配置；带 WiFi 机型仍强制开启无线）'
         required: false
         default: 'auto'
         type: choice

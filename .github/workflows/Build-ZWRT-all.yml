@@ -1,10 +1,9 @@
 name: Build ZWRT all (batch)
 
-# 批量构建：按 configs/profiles-next.txt（或 WiFi 分组清单）展开机型矩阵，每个机型一个 job
+# 批量构建：按 configs/profiles-next.txt（或无线制式分组清单）展开机型矩阵，每个机型一个 job
 # （复用 zwrt-build-reusable.yml，fail-fast: false），最后聚合到一个 Release。
 #
-# 与参考仓库 Build-PonWrt-all.yml 的区别：ZWRT 没有 configs/<profile>.config，
-# 机型矩阵来自按 WiFi 分组维护的机型清单，配置由可复用流程按 README 方式二现生成。
+# 机型矩阵来自按无线制式分组维护的机型清单，配置由可复用流程按 README 方式二现生成。
 
 on:
   repository_dispatch:
@@ -22,16 +21,17 @@ on:
         required: false
         default: 'all'
       wifi_group:
-        description: '按 WiFi 分组筛选机型（对应 configs/profiles-next-{wifi,nowifi}.txt）'
+        description: '按无线制式分组筛选机型（对应 configs/profiles-next-<组>.txt）'
         required: false
         default: 'all'
         type: choice
         options:
           - all
-          - wifi
+          - wifi6
+          - wifi7
           - nowifi
       auto_extra_config:
-        description: '按机型 WiFi 分组自动套用 extra-wifi.config / extra-nowifi.config'
+        description: '按机型分组自动套用 extra-{wifi6,wifi7,nowifi}.config'
         required: false
         default: 'auto'
         type: choice
@@ -44,7 +44,7 @@ on:
         default: 3
         type: number
       extra_config:
-        description: '可选 diffconfig 路径，如 configs/extra.config'
+        description: '可选 diffconfig 路径（相对仓库根）'
         required: false
         default: ''
       prebuilt_host:
@@ -224,7 +224,7 @@ jobs:
             echo "| 项 | 值 |"
             echo "| --- | --- |"
             echo "| 分支 | \`${BRANCH}\` |"
-            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi 机型无线全量强制开启） |"
+            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（Wi-Fi 6 / Wi-Fi 7 分开强制开启） |"
             echo "| 机型数 | ${{ steps.aggregate.outputs.count }} |"
             echo "| run | [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}) |"
             echo ""

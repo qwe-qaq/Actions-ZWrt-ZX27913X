@@ -2,13 +2,13 @@ name: ZWRT Build (reusable)
 
 # =============================================================
 # 可复用构建主体：由 build-zwrt.yml（单机型）与 Build-ZWRT-all.yml（批量）调用。
-# 与 qwe-qaq/Actions-OpenWrt-AN758X 的 build-ponwrt.yml 同骨架：
+# 构建主体步骤：
 #   释放磁盘 → clone → 算 key → 双通道恢复缓存 → prepare → feeds
 #   → 生成 .config → defconfig + 闭环校验 → 工具链 → download
 #   → 编译（日志聚合）→ 存缓存（actions/cache + Release 备份）
 #   → 组织/加时间戳 → Artifact + 滚动 Release → 缓存轮换
 #
-# 针对 ZWRT 的改造：
+# 要点：
 #   · 源站固定 fxfall/ZWRT，分支 next 进缓存前缀
 #   · ZX279133 / ZX279132 共用 zx279133 subtarget，机型不进 key
 #   · 按 README「方式二」生成最小 .config，无需自定义 defconfig / diy 脚本
@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       auto_extra_config:
-        description: 'auto = 按机型 WiFi 分组自动套用 extra-{wifi,nowifi}.config；off = 纯上游配置（带 WiFi 机型仍强制开启无线）'
+        description: 'auto = 按机型分组自动套用 extra-{wifi6,wifi7,nowifi}.config；off = 纯上游配置（带 WiFi 机型仍强制开启无线）'
         required: false
         type: string
         default: 'auto'
@@ -336,13 +336,13 @@ jobs:
       # ZWRT README「方式二：命令行快速生成单板 .config」
       # 机型包由 target.mk / DEVICE_PACKAGES / image/Config.in 自动装配，
       # 不需要 diy 脚本，也不要在这里塞自定义 defconfig。
-      # 附加 diffconfig 按「带 WiFi / 不带 WiFi」分组，单一数据源是
-      # configs/profiles-<branch>-{wifi,nowifi}.txt 两份机型清单。
+      # 附加 diffconfig 按「Wi-Fi 6 / Wi-Fi 7 / 不带 WiFi」分组，单一数据源是
+      # configs/profiles-<branch>-{wifi6,wifi7,nowifi}.txt 三份机型清单。
       - name: Generate .config
         run: |
           cd "$BUILD_ROOT/openwrt"
 
-          # 可选 files/ 覆盖（等价于参考流程的 Load custom configuration）
+          # 可选 files/ 覆盖
           if [ -d "$GITHUB_WORKSPACE/files" ]; then
             mkdir -p files
             cp -r "$GITHUB_WORKSPACE/files/." files/
@@ -350,17 +350,20 @@ jobs:
             [ -d files/etc/uci-defaults ] && chmod +x files/etc/uci-defaults/* 2>/dev/null
           fi
 
-          # ---- 判定机型 WiFi 分组 ----
-          WIFI_LIST="$GITHUB_WORKSPACE/configs/profiles-${REPO_BRANCH}-wifi.txt"
+          # ---- 判定机型 WiFi 分组（Wi-Fi 6 / Wi-Fi 7 / 不带 WiFi）----
+          WIFI6_LIST="$GITHUB_WORKSPACE/configs/profiles-${REPO_BRANCH}-wifi6.txt"
+          WIFI7_LIST="$GITHUB_WORKSPACE/configs/profiles-${REPO_BRANCH}-wifi7.txt"
           NOWIFI_LIST="$GITHUB_WORKSPACE/configs/profiles-${REPO_BRANCH}-nowifi.txt"
           in_list() { grep -qxF "$1" "$2" 2>/dev/null; }
-          if in_list "$PROFILE" "$WIFI_LIST"; then
-            WIFI_GROUP=wifi
+          if in_list "$PROFILE" "$WIFI7_LIST"; then
+            WIFI_GROUP=wifi7
+          elif in_list "$PROFILE" "$WIFI6_LIST"; then
+            WIFI_GROUP=wifi6
           elif in_list "$PROFILE" "$NOWIFI_LIST"; then
             WIFI_GROUP=nowifi
           else
             WIFI_GROUP=nowifi
-            echo "::warning::机型 ${PROFILE} 未登记到 configs/profiles-${REPO_BRANCH}-{wifi,nowifi}.txt，按不带 WiFi 处理；请补登机型清单"
+            echo "::warning::机型 ${PROFILE} 未登记到 configs/profiles-${REPO_BRANCH}-{wifi6,wifi7,nowifi}.txt，按不带 WiFi 处理；请补登机型清单"
           fi
           echo "WIFI_GROUP=${WIFI_GROUP}" >> "$GITHUB_ENV"
           echo "::notice::WiFi 分组: ${WIFI_GROUP}（机型 ${PROFILE} / 分支 ${REPO_BRANCH}）"
@@ -387,15 +390,16 @@ jobs:
             echo "ℹ 纯上游配置（auto_extra_config=off 且未指定 extra_config）"
           fi
 
-          # ---- 带 WiFi 机型：无线一律开启，不做机型特判 ----
-          # 从 configs/extra-wifi.config 的 WIFI_FORCE 区块取全量无线符号，
+          # ---- 带 WiFi 机型：无线一律开启，按制式分开，不做机型特判 ----
+          # 从 configs/extra-${WIFI_GROUP}.config 的 WIFI_FORCE 区块取本组符号，
           # 无条件补齐进 .config：无论机型实测状态正常与否、无论
           # auto_extra_config 是 auto/off、无论是否用了自定义 extra_config。
+          # Wi-Fi 6 组只拿 mt76 栈，Wi-Fi 7 组只拿 ath12k 栈，两套不混用。
           # 最终是否被 defconfig 剔除由上游源码/机型决定，CI 侧不裁剪。
-          if [ "$WIFI_GROUP" = 'wifi' ]; then
-            FORCE_SRC="$GITHUB_WORKSPACE/configs/extra-wifi.config"
+          if [ "$WIFI_GROUP" = 'wifi6' ] || [ "$WIFI_GROUP" = 'wifi7' ]; then
+            FORCE_SRC="$GITHUB_WORKSPACE/configs/extra-${WIFI_GROUP}.config"
             if [ ! -f "$FORCE_SRC" ]; then
-              echo "::error::缺 configs/extra-wifi.config，无法强制开启无线"; exit 1
+              echo "::error::缺 configs/extra-${WIFI_GROUP}.config，无法强制开启无线"; exit 1
             fi
             FORCE_TMP="$(mktemp)"
             awk '/^# WIFI_FORCE_BEGIN/{f=1;next} /^# WIFI_FORCE_END/{f=0} f && /^CONFIG_[A-Za-z0-9_-]+=/{print $1}' "$FORCE_SRC" > "$FORCE_TMP"
@@ -412,8 +416,8 @@ jobs:
             if [ "$TOTAL" -eq 0 ]; then
               echo "::error::WIFI_FORCE 区块为空，未开启任何无线符号"; exit 1
             fi
-            echo "✅ 带 WiFi 机型：无线全量强制开启（清单 ${TOTAL} 项，本次补齐 ${ADDED} 项，不分机型状态）"
-            echo "::notice::WIFI_FORCE 生效：${PROFILE} 的 .config 已含全部 ${TOTAL} 个无线符号"
+            echo "✅ ${WIFI_GROUP} 组：无线全量强制开启（清单 ${TOTAL} 项，本次补齐 ${ADDED} 项，不分机型状态）"
+            echo "::notice::WIFI_FORCE 生效：${PROFILE} 按 ${WIFI_GROUP} 组已含全部 ${TOTAL} 个无线符号"
           fi
 
           echo "CONFIG_FILE=${CFG:-（纯上游）}" >> "$GITHUB_ENV"
@@ -871,7 +875,7 @@ jobs:
             echo "| 项目 | 详情 |"
             echo "|------|------|"
             echo "| 机型 | \`${PROFILE}\` |"
-            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（带 WiFi 机型无线全量强制开启 / 不带 WiFi 不引入无线包） |"
+            echo "| WiFi 分组 | \`${WIFI_GROUP}\`（Wi-Fi 6 / Wi-Fi 7 分开强制开启；不带 WiFi 不引入无线包） |"
             echo "| Subtarget | \`${SUBTARGET}\`（ZX279133 / ZX279132） |"
             echo "| 附加配置 | \`${CONFIG_FILE}\` |"
             echo "| 源码 | ${REPO_URL} |"
