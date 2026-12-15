@@ -1,6 +1,6 @@
 # Actions-ZWRT — ZWRT 云编译流程
 
-把 [qwe-qaq/Actions-OpenWrt-AN758X](https://github.com/qwe-qaq/Actions-OpenWrt-AN758X/tree/main) 的云编译流程，改写为面向 [fxfall/ZWRT](https://github.com/fxfall/ZWRT) 的 GitHub Actions 工作流。
+
 
 ZWRT 是标准 ImmortalWrt 树（`v25.12.1` + Linux 7.3.8，`zte/zx279133` subtarget，兼容 ZX279133 / ZX279132），README 明确说明**无需额外脚本或自定义 defconfig**，`make menuconfig` 选机型即可出固件。因此本流程保留了参考仓库的「滚动缓存 + 预热 + 配置闭环校验 + 日志聚合 + 滚动 Release」骨架，把与 Airoha ponwrt 绑定的部分全部替换掉。
 
@@ -32,20 +32,6 @@ configs/
   extra.config.example       自定义配置的索引说明
 ```
 
-## 与参考流程的对应关系
-
-| 参考（AN758X / ponwrt） | 本流程（ZWRT） |
-| --- | --- |
-| 源站 fork / pbs05/ponwrt，分支 master | 固定 `fxfall/ZWRT`，分支 `next` 进缓存前缀 |
-| SoC `an7581` / `an7583` 选择 | 固定 `CONFIG_TARGET_zte_zx279133`（两个 SoC 共用 subtarget），机型不进缓存 key |
-| 12 份 `configs/<profile>.config` diffconfig | 按 ZWRT README「方式二」现生成最小 `.config`，可选 `extra_config` 追加差异 |
-| `CONFIG_TARGET_DEVICE_airoha_${SOC}_DEVICE_${PROFILE}` | `CONFIG_TARGET_zte_zx279133_DEVICE_${PROFILE}` |
-| `diy-part1.sh` / `diy-part2.sh` / FTTR 私库 / 加密增强 | 全部移除；可选 `configs/extra.config` 与 `files/` 覆盖 |
-| PON 关键包 / 状态插件 / LED 校验 | NPU / SEC / 控制包与 `DEVICE_PACKAGES` 闭环校验（`validate-config.sh`） |
-| `ponwrt-<源站>-<分支>-<SoC>-<host_mode>-<commit>` | `zwrt-<源站>-<分支>-<subtarget>-<host_mode>-<commit>` |
-| Release 滚动 tag `ponwrt-...` | `zwrt-zx279133-<profile>-<host_mode>-<branch>` |
-
-保留下来的核心机制：双通道缓存（actions/cache + Release `cache-backup`）、`-early` 早期保存、`freeze` 冻结 build_dir host 戳、`prepare` 刷新非 target 戳、`CACHE_EXACT` 判定、旧代 rollover、dl 按周缓存、编译失败日志聚合与 artifact、sysupgrade 文件名时间戳、滚动 Release + 自动清理旧 run / 旧 tag。
 
 ## 部署
 
@@ -84,28 +70,6 @@ Build ZWRT (single profile) →  profile=机型、scope=firmware
 
 `Build-ZWRT-all.yml` 额外有 `wifi_group`（默认 `all`，可选 `wifi` / `nowifi`）、`profiles`（逗号/空格/分号分隔，留空或 `all` 展开所选分组全部机型）、`auto_extra_config`、`max_parallel`（默认 3）、`prune_release`（默认 true）；批量 job 只传 Artifact，由 `publish` job 聚合到固定 tag `zwrt-batch-<branch>`。
 
-## WiFi 分组配置
-
-`configs/` 里的机型清单与 diffconfig 都按「带 WiFi / 不带 WiFi」分开，单一数据源是三份 `next` 清单（全量 + wifi + nowifi），`auto_extra_config=auto` 时流程按机型自动套用对应配置：
-
-| 分组 | 机型数 | 配置 | 典型机型 |
-| --- | --- | --- | --- |
-| 带 WiFi | 8 | `configs/extra-wifi.config` | `zte_g7615av5`（MT7916 Wi-Fi 6）、`zte_g7715v5`（QCN9224 Wi-Fi 7） |
-| 不带 WiFi | 8 | `configs/extra-nowifi.config` | `zte_zxslc-sr1010`、`star_sg350h`、`zte_f7005tv3` |
-
-**规则（按当前要求）**：带 WiFi 分组的机型，无线**一律开启，不管机型实测状态正常还是不正常**，不做机型特判。`configs/extra-wifi.config` 的 `WIFI_FORCE` 区块列出全量无线符号（`kmod-mac80211` / `kmod-cfg80211` / `kmod-mt7915e` / `kmod-mt7916-firmware` / `kmod-ath12k` / `ath12k-firmware-qcn9274` / `wpad-openssl` / `zte-wlan-caldata` / `iw` / `iwinfo`），由「Generate .config」步骤无条件补齐进 `.config` —— 即使 `auto_extra_config=off` 或用了自定义 `extra_config` 也照样生效。
-
-不带 WiFi 配置**完全不出现无线符号**，只放通用诊断工具（`tcpdump` / `iperf3` / `ethtool-full` / `i2c-tools` / UBI/NAND 工具）。给错组会触发 `validate-config.sh` 的分组一致性 warning。
-
-⚠ 已知后果（要求如此，接受）：给不对应硬件的机型写 `=y`，`make defconfig` 会静默剔除并报 `WARNING:`，个别符号可能把另一套无线栈拉进镜像。CI 侧不做机型级裁剪，最终以 defconfig 展开后的 `.config` 为准。
-
-细节说明：
-
-- **不再做机型特判**：`skyworth_sk-d849n-cu`（按需启用）、`zte_g7715v5`（Wi-Fi 7 / ath12k）、仅产 `initramfs.itb` 的机型等，一律套同一份 `WIFI_FORCE` 全量清单。
-- `zte_g7615`、`zte_g7715v5`、`zte_f7615mv3` 等仅产 `initramfs.itb`，属带 WiFi 组但没有 sysupgrade 固件，时间戳脚本会提示而不改名。
-- 新增机型若没登记进 `profiles-next-wifi.txt` / `profiles-next-nowifi.txt`，流程按「不带 WiFi」处理并给 warning，同时提示补登清单（全量清单也要同步）。
-
-想自定义：复制一份改名为 `configs/extra.config`，在 `extra_config` 里填该路径（显式指定优先）；想关掉自动附加配置用 `auto_extra_config=off`（带 WiFi 机型的无线强制补齐不受影响）。批量构建选 `wifi_group=wifi` / `nowifi` 只编对应那一组，且显式 `profiles` 列表会与所选分组取交集并提示被剔除的机型。
 
 ## 构建流程（zwrt-build-reusable.yml）
 
