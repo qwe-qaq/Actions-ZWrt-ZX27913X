@@ -9,11 +9,10 @@
 #     1) 机型符号 / .targetinfo 里的 Target-Profile 是否存在
 #     2) 全机型必备的 NPU / 加密 / 控制包是否仍被选中
 #     3) DEVICE_PACKAGES 闭环（含 -pkg 减项处理）
-#     4) next 分支的 zwrt-ppu-selftest 自检链路提示
+#     4) WiFi 分组一致性（第 4 参数 wifi6 / wifi7 / nowifi）
+#     5) next 分支的 zwrt-ppu-selftest 自检链路提示
 #
-#   5) WiFi 分组一致性（第 4 参数 wifi / nowifi，来自机型清单）
-#
-#   用法: bash scripts/validate-config.sh <openwrt_dir> <profile> <branch> [wifi|nowifi]
+#   用法: bash scripts/validate-config.sh <openwrt_dir> <profile> <branch> [wifi6|wifi7|nowifi]
 # =============================================================
 
 set -uo pipefail
@@ -24,7 +23,7 @@ BRANCH="${3:-next}"
 WIFI_GROUP="${4:-}"
 cd "$OW" || { echo "::error::无法进入 $OW"; exit 1; }
 
-# .config 允许行尾注释（参考仓库的 diffconfig 大量使用），
+# .config 允许行尾注释，
 # 所以不能用 grep -qx 整行匹配，只认「行首符号=值」后接空白或行尾。
 has_sym() { grep -qE "^${1}=${2}([[:space:]]|$)" .config; }
 has_pkg() { has_sym "CONFIG_PACKAGE_${1}" "$2"; }
@@ -100,7 +99,7 @@ done
 # 3) DEVICE_PACKAGES 闭环
 #    DEVICE_PACKAGES 经 target-metadata 变成 select DEFAULT_<pkg>；
 #    元数据陈旧就指空、包静默消失，直到 image.mk 组装镜像才硬失败。
-#    减项（-pkg / pkg:variant / ~pkg）与参考流程同样处理。
+#    减项处理：-pkg / pkg:variant / ~pkg。
 # ---------------------------------------------------------------
 echo "===== DEVICE_PACKAGES 闭环 ====="
 DEVPKGS=$(awk -v p="DEVICE_${PROFILE}" '
@@ -155,45 +154,71 @@ else
 fi
 
 # ---------------------------------------------------------------
-# 4) WiFi 分组一致性
-#    规则：带 WiFi 分组机型的无线一律开启（Generate .config 已无条件补齐
-#    WIFI_FORCE 全量符号），不带 WiFi 分组不得出现无线包。
-#    这里只做「串组 / 被剔除」提醒，不硬失败 —— defconfig 是否保留
-#    符号由上游源码与机型决定，CI 侧不做机型级裁剪。
-#    单一数据源是 configs/profiles-<branch>-{wifi,nowifi}.txt。
+# 4) WiFi 分组一致性（Wi-Fi 6 / Wi-Fi 7 / 不带 WiFi 三组分开）
+#    规则：wifi6 组只走 mt76 栈、wifi7 组只走 ath12k 栈、nowifi 组不引入无线包。
+#    Generate .config 已按组无条件补齐各自的 WIFI_FORCE 符号，
+#    这里看 defconfig 展开后的存活情况与「串组」痕迹，不硬失败 ——
+#    defconfig 是否保留符号由上游源码与机型决定，CI 侧不做机型级裁剪。
+#    单一数据源是 configs/profiles-<branch>-{wifi6,wifi7,nowifi}.txt。
 # ---------------------------------------------------------------
 if [ -n "$WIFI_GROUP" ]; then
   echo "===== WiFi 分组一致性（${WIFI_GROUP}）====="
-  WIFI_PKGS="kmod-mt7915e kmod-mt7916-firmware kmod-ath12k ath12k-firmware-qcn9274 wpad-openssl zte-wlan-caldata kmod-mac80211 kmod-cfg80211 iw iwinfo"
+  WIFI6_STACK="kmod-mt7915e kmod-mt7916-firmware"
+  WIFI7_STACK="kmod-ath12k ath12k-firmware-qcn9274"
+  COMMON="wpad-openssl zte-wlan-caldata kmod-mac80211 kmod-cfg80211 iw iwinfo"
+  WIFI_PKGS="$WIFI6_STACK $WIFI7_STACK $COMMON"
   HIT_WIFI=""
   for p in $WIFI_PKGS; do
     has_pkg "$p" y && HIT_WIFI="$HIT_WIFI $p"
   done
 
+  # 列出某组符号在 .config 里的命中数
+  count_hit() {
+    local n=0 q
+    for q in $1; do has_pkg "$q" y && n=$((n + 1)); done
+    echo "$n"
+  }
+  cross_check() {
+    # $1 = 不该出现的栈符号串, $2 = 该栈的名字
+    local n
+    n="$(count_hit "$1")"
+    if [ "$n" -gt 0 ]; then
+      echo "::warning::${WIFI_GROUP} 组的 .config 里出现了 ${2} 栈符号（${n} 个），两套无线栈不应混用"
+      echo "::warning:: · 多半是用错了 extra-${2}.config 或误勾选；可核对 CONFIG_FILE 与 defconfig 的 WARNING: 汇总"
+    else
+      echo "✅ ${WIFI_GROUP} 组未混入 ${2} 栈符号"
+    fi
+  }
+  core_check() {
+    # $1 = 本组核心符号串, $2 = 栈名字
+    local n
+    n="$(count_hit "$1")"
+    if [ "$n" -eq 0 ]; then
+      echo "::warning::defconfig 后未检出 ${2} 核心驱动符号"
+      echo "::warning:: · CI 侧已按组强制写入 WIFI_FORCE 符号，被剔除属上游机型/源码行为，不做机型特判"
+      echo "::warning:: · 可核对 tmp/.targetinfo 的 Target-Profile-Packages 与 defconfig 的 WARNING: 汇总"
+    else
+      echo "✅ ${WIFI_GROUP} 组无线栈已装配（命中 ${n} 个核心符号）"
+    fi
+    [ -n "$HIT_WIFI" ] && echo "  无线包明细:$HIT_WIFI"
+  }
+
   case "$WIFI_GROUP" in
     nowifi)
       if [ -n "$HIT_WIFI" ]; then
         echo "::warning::不带 WiFi 机型的 .config 里出现了无线包:$HIT_WIFI"
-        echo "::warning::多半是用错了 extra-wifi.config 或误勾选；这些包会被 defconfig 剔除或徒增镜像体积"
+        echo "::warning::多半是用错了 extra-wifi6/wifi7.config 或误勾选；这些包会被 defconfig 剔除或徒增镜像体积"
       else
         echo "✅ 不带 WiFi 机型未引入无线包"
       fi
       ;;
-    wifi)
-      # CI 侧已无条件写入 WIFI_FORCE 全量符号；这里看 defconfig 展开后的存活情况
-      CORE="kmod-mt7915e kmod-ath12k wpad-openssl"
-      N=0
-      for p in $CORE; do
-        has_pkg "$p" y && N=$((N + 1))
-      done
-      if [ "$N" -eq 0 ]; then
-        echo "::warning::defconfig 后未检出 mt76 / ath12k 核心驱动符号"
-        echo "::warning:: · CI 侧已强制写入 WIFI_FORCE 全量无线符号，被剔除属上游机型/源码行为，不做机型特判"
-        echo "::warning:: · 可核对 tmp/.targetinfo 的 Target-Profile-Packages 与 defconfig 的 WARNING: 汇总"
-      else
-        echo "✅ 带 WiFi 机型无线栈已装配（命中 ${N} 个核心符号）"
-      fi
-      [ -n "$HIT_WIFI" ] && echo "  无线包明细:$HIT_WIFI"
+    wifi6)
+      cross_check "$WIFI7_STACK" "wifi7"
+      core_check "kmod-mt7915e wpad-openssl" "mt76"
+      ;;
+    wifi7)
+      cross_check "$WIFI6_STACK" "wifi6"
+      core_check "kmod-ath12k wpad-openssl" "ath12k"
       ;;
     *)
       echo "::warning::未知的 WiFi 分组 '$WIFI_GROUP'，跳过一致性检查"

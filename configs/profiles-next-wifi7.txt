@@ -1,0 +1,2 @@
+# ZWRT next · Wi-Fi 7 机型（QCN9224 / ath12k，1 个）
+zte_g7715v5

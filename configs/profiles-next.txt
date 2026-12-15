@@ -1,0 +1,18 @@
+# ZWRT next 分支（v4.0 / ZFP V4.0）全量机型清单
+# 机型存在性由 scripts/validate-config.sh 对照 tmp/.targetinfo 硬校验。
+zte_zxslc-sr1010
+zte_zxslc-sr1010-max
+star_sg350h
+cmdc_hx5-9salite
+zte_f7005mv3
+zte_f7005tv3
+zte_g7615
+zte_g7615av5
+skyworth_sk-d849n-cu
+skyworth_sk-d840n
+zte_f7615uv3b
+zte_f7615mv3
+zte_f7615mv30
+zte_g7615v2
+zte_f7015uv3b
+zte_g7715v5

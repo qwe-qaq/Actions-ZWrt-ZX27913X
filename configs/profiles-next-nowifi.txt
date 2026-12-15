@@ -1,0 +1,9 @@
+# ZWRT next · 不带 WiFi 机型（8 个）
+zte_zxslc-sr1010
+zte_zxslc-sr1010-max
+star_sg350h
+cmdc_hx5-9salite
+zte_f7005mv3
+zte_f7005tv3
+skyworth_sk-d840n
+zte_f7015uv3b

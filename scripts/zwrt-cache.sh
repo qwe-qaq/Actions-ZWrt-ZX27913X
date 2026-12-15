@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================
 # zwrt-cache.sh —— ZWRT 整体构建缓存助手
-#   移植并适配自 VIKINGYFY/OpenWRT-CI 的 pwrt-cache.sh
 #
 #   1) 缓存对象是目录本身，不自己打 tar：
 #        staging_dir/host*   host + hostpkg（go / python 在这）
